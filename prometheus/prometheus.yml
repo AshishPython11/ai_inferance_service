@@ -1,0 +1,44 @@
+# =============================================================================
+# Prometheus Configuration
+# Scrapes metrics from the AI Inference Service API
+# =============================================================================
+
+global:
+  # How often Prometheus polls each target
+  scrape_interval: 15s
+
+  # How often Prometheus evaluates alerting rules
+  evaluation_interval: 15s
+
+  # Labels added to all time series from this Prometheus instance
+  external_labels:
+    environment: production
+    service: ai-inference-service
+
+# ── Alert rules (placeholder — create alert_rules.yml to enable) ─────────────
+# rule_files:
+#   - /etc/prometheus/alert_rules.yml
+
+# ── Scrape targets ────────────────────────────────────────────────────────────
+scrape_configs:
+
+  # AI Inference Service — FastAPI application metrics
+  - job_name: ai-inference-service
+    static_configs:
+      - targets:
+          - api-service:8000
+    metrics_path: /metrics
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    # Labels added to every metric from this job
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+
+  # Prometheus self-monitoring
+  - job_name: prometheus
+    static_configs:
+      - targets:
+          - localhost:9090
+    metrics_path: /metrics
+    scrape_interval: 30s
