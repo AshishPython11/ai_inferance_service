@@ -1,0 +1,227 @@
+# =============================================================================
+# AI Inference Service — Docker Compose
+#
+# Services:
+#   nginx         — Reverse proxy, rate limiter, SSE proxy (port 80)
+#   api-service   — FastAPI inference API (port 8000, internal only)
+#   llama-service — llama.cpp inference backend (port 8080, internal only)
+#   redis         — Exact-match response cache
+#   prometheus    — Metrics collection (port 9090)
+#
+# Quick start:
+#   1. cp .env.example .env && edit .env
+#   2. ./scripts/download_model.sh
+#   3. docker compose up -d
+#   4. curl http://localhost/health
+# =============================================================================
+
+services:
+
+  # ── Nginx Reverse Proxy ─────────────────────────────────────────────────────
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: ai-nginx
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      api-service:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    networks:
+      - ai-net
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # ── AI Inference API ────────────────────────────────────────────────────────
+  api-service:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    container_name: ai-api
+    # Do NOT expose externally — traffic routes through nginx
+    expose:
+      - "8000"
+    environment:
+      # Authentication
+      AUTH_ENABLED: ${AUTH_ENABLED:-true}
+      API_KEYS: ${API_KEYS:?API_KEYS must be set in .env}
+
+      # Model
+      DEFAULT_MODEL: ${DEFAULT_MODEL:-qwen3-14b}
+      MODEL_REGISTRY_PATH: model_registry.yaml
+
+      # Queue
+      MAX_CONCURRENT_REQUESTS: ${MAX_CONCURRENT_REQUESTS:-10}
+      MAX_QUEUE_SIZE: ${MAX_QUEUE_SIZE:-100}
+      QUEUE_WAIT_TIMEOUT: ${QUEUE_WAIT_TIMEOUT:-30}
+      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-300}
+
+      # llama.cpp backend
+      LLAMA_HOST: llama-service
+      LLAMA_PORT: "8080"
+
+      # Redis cache
+      REDIS_URL: redis://redis:6379/0
+      CACHE_ENABLED: ${CACHE_ENABLED:-true}
+      CACHE_TTL: ${CACHE_TTL:-3600}
+
+      # Validation
+      MAX_CONTEXT_LENGTH: ${MAX_CONTEXT_LENGTH:-8192}
+      MAX_OUTPUT_TOKENS: ${MAX_OUTPUT_TOKENS:-2048}
+      MAX_MESSAGE_COUNT: ${MAX_MESSAGE_COUNT:-100}
+
+      # Circuit breaker
+      CIRCUIT_BREAKER_FAILURE_THRESHOLD: ${CIRCUIT_BREAKER_FAILURE_THRESHOLD:-5}
+      CIRCUIT_BREAKER_RECOVERY_TIMEOUT: ${CIRCUIT_BREAKER_RECOVERY_TIMEOUT:-30}
+
+      # Logging
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+    depends_on:
+      llama-service:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          # API service is lightweight — model memory lives in llama-service
+          memory: 4G
+    volumes:
+      - ./model_registry.yaml:/app/model_registry.yaml:ro
+    networks:
+      - ai-net
+
+  # ── llama.cpp Inference Backend ─────────────────────────────────────────────
+  llama-service:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    container_name: ai-llama
+    expose:
+      - "8080"
+    # --parallel 10  : enable 10 concurrent inference slots (matches MAX_CONCURRENT_REQUESTS)
+    # --threads 48   : use 48 of 64 available CPU cores (leave 16 for OS + API service)
+    # --ctx-size 8192: context window per slot
+    # --no-mmap      : load model into RAM (faster for repeated access on RAM-limited systems)
+    command: >
+      --model /models/${MODEL_FILE:-qwen3-14b-q8.gguf}
+      --host 0.0.0.0
+      --port 8080
+      --ctx-size ${LLAMA_CTX_SIZE:-8192}
+      --parallel ${LLAMA_PARALLEL:-10}
+      --threads ${LLAMA_THREADS:-48}
+      --no-mmap
+    volumes:
+      - ./models:/models:ro
+    healthcheck:
+      # llama-server takes up to 120s to load a 15GB model — generous start_period
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+    restart: unless-stopped
+    depends_on:
+      model-downloader:
+        condition: service_completed_successfully
+    deploy:
+      resources:
+        limits:
+          # Qwen3-14B Q8 ≈ 15GB + KV cache for 10 slots × 8192 context ≈ 12GB = 27GB target
+          # Set to 45GB to stay within hardware limit and allow headroom
+          memory: 45G
+    networks:
+      - ai-net
+
+  # ── Auto Model Downloader ───────────────────────────────────────────────────
+  model-downloader:
+    image: alpine:3.20
+    container_name: ai-model-downloader
+    volumes:
+      - ./models:/models:rw
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        if [ ! -s /models/${MODEL_FILE:-qwen3-14b-q8.gguf} ]; then
+          echo "Model file not found or empty. Downloading ${MODEL_FILE:-qwen3-14b-q8.gguf}..."
+          wget -O /models/${MODEL_FILE:-qwen3-14b-q8.gguf} "${MODEL_DOWNLOAD_URL:-https://huggingface.co/Qwen/Qwen3-14B-GGUF/resolve/main/Qwen3-14B-Q8_0.gguf}"
+          echo "Download completed successfully."
+        else
+          echo "Model file already exists and has data. Skipping download."
+        fi
+    networks:
+      - ai-net
+
+  # ── Redis Cache ─────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7.4-alpine
+    container_name: ai-redis
+    expose:
+      - "6379"
+    command: >
+      redis-server
+      --maxmemory 2gb
+      --maxmemory-policy allkeys-lru
+      --save ""
+      --appendonly no
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    networks:
+      - ai-net
+
+  # ── Prometheus Metrics Collection ───────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v3.0.0
+    container_name: ai-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+      - "--web.enable-lifecycle"    # Allow config reload via POST /-/reload
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    networks:
+      - ai-net
+
+# ── Networks ──────────────────────────────────────────────────────────────────
+networks:
+  ai-net:
+    driver: bridge
+    name: ai-inference-network
+
+# ── Volumes ───────────────────────────────────────────────────────────────────
+volumes:
+  prometheus_data:
+    name: ai-prometheus-data

@@ -1,0 +1,33 @@
+# Model Registry
+# Defines all models available to the AI Inference Service.
+# Add new models here — no code changes required.
+
+models:
+  - id: qwen3-14b
+    enabled: true
+    engine: llama
+    path: /models/qwen3-14b-q8.gguf
+    context_length: 8192
+    description: "Qwen3 14B quantized to Q8_0 for CPU-only inference on Intel Xeon Gold 6430"
+
+  - id: qwen2.5-7b-q4
+    enabled: true
+    engine: llama
+    path: /models/qwen2.5-7b-q4.gguf
+    context_length: 8192
+    description: "Qwen2.5 7B quantized to Q4_K_M for lightweight local testing on laptops"
+
+  # Future models (uncomment and set enabled: true when ready)
+  # - id: qwen3-32b
+  #   enabled: false
+  #   engine: llama
+  #   path: /models/qwen3-32b-q4.gguf
+  #   context_length: 8192
+  #   description: "Qwen3 32B Q4 — requires additional RAM"
+
+  # - id: mistral-7b
+  #   enabled: false
+  #   engine: llama
+  #   path: /models/mistral-7b-q8.gguf
+  #   context_length: 8192
+  #   description: "Mistral 7B Q8 for fast, lightweight inference"
