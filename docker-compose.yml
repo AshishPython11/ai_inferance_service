@@ -126,6 +126,7 @@ services:
       --parallel ${LLAMA_PARALLEL:-10}
       --threads ${LLAMA_THREADS:-48}
       --no-mmap
+      --cache-ram 0
     volumes:
       - ./models:/models:ro
     healthcheck:
